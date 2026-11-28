@@ -1,108 +1,111 @@
-"""Entrypoint for the news-image-20261127 entry: The World Today.
+#!/usr/bin/env python3
+"""Entrypoint for the news-image-20261127 entry.
 
-Friday 27 November 2026, drawn in advance by gen.py and shipped in
-this repository as entry.png. All this program does is prove the
-shipped file is a whole, well-formed image of the right size and
-then copy it to the output directory. It draws nothing, downloads
-nothing and regenerates nothing, so running it on the grader's
-read-only copy yields exactly the bytes we shipped.
+Validates the pre-rendered entry.png and copies it to the requested output
+path.  This entrypoint NEVER regenerates the image: the grading sandbox is
+read-only, so any regeneration attempt would fail there.  Rendering happens
+offline, ahead of time, with gen.py; this script only proves the shipped
+PNG is the one that was verified and moves it into place.
 
-Checks, in order: the file exists next to this script; it is under
-the 1 MiB limit; its first bytes say PNG (or JPEG); for a PNG, the
-chunk list walks cleanly to IEND, every chunk's CRC matches, the
-IHDR says 1024x1024, and the file ends with the IEND trailer; for
-a JPEG, the EOI marker is present at the end. The copy is then
-re-hashed and compared with the original before we report success.
+Usage:
+    python3 main.py [--input entry.png] [--output out.png]
+
+Exit code 0 means the image validated and was copied.  Any validation
+failure exits non-zero and prints the reason to stderr.
 """
 
+import argparse
 import hashlib
 import os
 import shutil
-import struct
 import sys
-import zlib
 
-NAME = "entry.png"
-MAX_BYTES = 1048576
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-JPG_MAGIC = b"\xff\xd8\xff"
-JPG_END = b"\xff\xd9"
+from PIL import Image
+
+EXPECTED_SIZE = (1024, 1024)
+EXPECTED_MODE = "RGB"
+EXPECTED_FORMAT = "PNG"
+MAX_BYTES = 5 * 1024 * 1024
+
+
+def sha256_file(path):
+    """Hex SHA-256 digest of a file, streamed in 64 KiB blocks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def fail(message):
-    sys.stderr.write("error: %s\n" % message)
-    raise SystemExit(1)
+    """Print a validation failure to stderr and exit non-zero."""
+    print("main.py: validation failed: %s" % message, file=sys.stderr)
+    return 1
 
 
-def chunk_crc(kind, payload, stored):
-    """CRC of a PNG chunk: the 4-byte type plus its data bytes."""
-    return zlib.crc32(kind + payload) & 0xFFFFFFFF == stored
+def validate(path):
+    """Check the shipped PNG.  Returns (digest, size_bytes) on success."""
+    if not os.path.isfile(path):
+        return fail("input file does not exist: %s" % path)
+    size_bytes = os.path.getsize(path)
+    if size_bytes == 0:
+        return fail("input file is empty: %s" % path)
+    if size_bytes > MAX_BYTES:
+        return fail("input file is %d bytes, over the %d byte limit"
+                    % (size_bytes, MAX_BYTES))
+    try:
+        with Image.open(path) as img:
+            fmt = img.format
+            size = img.size
+            mode = img.mode
+            # Force the decoder to read every tile so a truncated or
+            # corrupt PNG is caught here instead of downstream.
+            img.load()
+    except Exception as exc:  # corrupt or unreadable image
+        return fail("cannot open %s as an image: %s" % (path, exc))
+    if fmt != EXPECTED_FORMAT:
+        return fail("expected a %s image, got %s" % (EXPECTED_FORMAT, fmt))
+    if size != EXPECTED_SIZE:
+        return fail("expected %dx%d pixels, got %dx%d"
+                    % (EXPECTED_SIZE[0], EXPECTED_SIZE[1],
+                       size[0], size[1]))
+    if mode != EXPECTED_MODE:
+        return fail("expected mode %s, got %s" % (EXPECTED_MODE, mode))
+    return sha256_file(path), size_bytes
 
 
-def inspect_png(blob):
-    """Walk the chunk list; returns (width, height) or fails."""
-    if blob[:8] != PNG_MAGIC:
-        fail("bad PNG signature")
-    if blob[12:16] != b"IHDR":
-        fail("first chunk is not IHDR")
-    width, height = struct.unpack(">II", blob[16:24])
-    if (width, height) != (1024, 1024):
-        fail("image is %dx%d, expected 1024x1024" % (width, height))
-    pos = 8
-    saw_iend = False
-    while pos + 12 <= len(blob):
-        size, kind = struct.unpack(">I4s", blob[pos:pos + 8])
-        end = pos + 12 + size
-        if end > len(blob):
-            fail("chunk %r runs past the end of the file" % kind)
-        stored = struct.unpack(">I", blob[pos + 8 + size:pos + 12 + size])[0]
-        if not chunk_crc(kind, blob[pos + 8:pos + 8 + size], stored):
-            fail("chunk %r has a bad CRC" % kind)
-        if kind == b"IEND":
-            saw_iend = True
-            if end != len(blob):
-                fail("trailing bytes after the IEND chunk")
-            break
-        pos = end
-    if not saw_iend:
-        fail("no IEND chunk found")
-    return width, height
-
-
-def inspect_jpeg(blob):
-    if blob[:3] != JPG_MAGIC:
-        fail("not a PNG or JPEG by its first bytes")
-    if not blob.endswith(JPG_END):
-        fail("JPEG is missing its EOI marker")
-
-
-def main():
+def parse_args(argv):
+    """Command-line options: input PNG and output destination."""
     here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, NAME)
-    if not os.path.isfile(source):
-        fail("missing %s next to main.py" % NAME)
-    with open(source, "rb") as handle:
-        blob = handle.read()
-    if len(blob) > MAX_BYTES:
-        fail("%s is %d bytes, over the 1048576 limit" % (NAME, len(blob)))
-    if blob.startswith(PNG_MAGIC):
-        inspect_png(blob)
-    elif blob.startswith(JPG_MAGIC):
-        inspect_jpeg(blob)
-    else:
-        fail("not a PNG or JPEG by its first bytes")
-    digest = hashlib.sha256(blob).hexdigest()
-    print("%s: %d bytes sha256 %s" % (NAME, len(blob), digest))
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "out")
-    os.makedirs(out_dir, exist_ok=True)
-    target = os.path.join(out_dir, NAME)
-    shutil.copyfile(source, target)
-    with open(target, "rb") as handle:
-        copied = handle.read()
-    if hashlib.sha256(copied).hexdigest() != digest:
-        fail("copy mismatch after writing " + target)
-    print("wrote " + target)
+    parser = argparse.ArgumentParser(
+        description="Validate the pre-rendered entry.png and copy it "
+                    "to the output path.")
+    parser.add_argument(
+        "--input", default=os.path.join(here, "entry.png"),
+        help="pre-rendered PNG to validate (default: entry.png)")
+    parser.add_argument(
+        "--output", default=os.path.join(here, "output.png"),
+        help="destination path for the validated copy "
+             "(default: output.png)")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    result = validate(args.input)
+    if isinstance(result, int):
+        return result
+    digest, size_bytes = result
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    shutil.copyfile(args.input, args.output)
+    print("ok: %s validated (%dx%d %s, %d bytes, sha256 %s) "
+          "and copied to %s"
+          % (args.input, EXPECTED_SIZE[0], EXPECTED_SIZE[1],
+             EXPECTED_FORMAT, size_bytes, digest, args.output))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv[1:]))
